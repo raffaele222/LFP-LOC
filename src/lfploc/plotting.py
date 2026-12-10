@@ -135,7 +135,7 @@ def plot_clusters_on_probe(cluster_labels, cluster_to_color, probe_params, save_
     plt.close()
 
 
-def plot_coordinates_on_atlas(AP, ML, DV, rgb_image, x_plot, y_plot, text_pos, resolution_um, borders, save_dir, custom_format):
+def plot_coordinates_on_atlas(AP, ML, DV, rgb_image, x_plot, y_plot, text_pos, resolution_um, borders, save_dir, custom_format, probe_placement="coronal"):
     fig, ax = plt.subplots(figsize=(8,8))
     ax.imshow(rgb_image)
     ax.plot(x_plot, y_plot, marker="o", markerfacecolor="red", markeredgecolor="red")
@@ -144,10 +144,14 @@ def plot_coordinates_on_atlas(AP, ML, DV, rgb_image, x_plot, y_plot, text_pos, r
         color_text = "black"
     ax.text(text_pos[1], text_pos[0], f'AP: {AP} mm\nML: {ML} mm\nDV: {DV} mm', color=color_text, fontsize=10)
     configure_axes_in_um(ax, rgb_image.shape, resolution_um)
+    ax.set_xlabel("AP (um, posterior to the right)" if probe_placement == "sagittal" else "ML (um)")
+    ax.set_ylabel("DV (um)")
+    ax.set_title(f"{probe_placement.capitalize()} atlas slice")
     fig.savefig(f"{save_dir}\\coordinates_on_atlas.{custom_format}", format=custom_format, bbox_inches="tight", dpi=600)
 
 
-def plot_evaluation_matrix(evaluation_mat_label, max_ind, z_shift, best_x_shift, best_y_shift, resolution_um, plot_extent, save_report_dir, save_report_format):
+def plot_evaluation_matrix(evaluation_mat_label, max_ind, z_shift, best_x_shift, best_y_shift, resolution_um, plot_extent, save_report_dir, save_report_format, probe_placement="coronal"):
+    horizontal_axis, normal_axis = ("ML", "AP") if probe_placement == "coronal" else ("AP", "ML")
     plt.figure()
     for j in range(len(z_shift)):
         plt.subplot(int(np.ceil(len(z_shift)/np.sqrt(len(z_shift)))), int(np.floor(np.sqrt(len(z_shift)))), j+1)
@@ -160,9 +164,9 @@ def plot_evaluation_matrix(evaluation_mat_label, max_ind, z_shift, best_x_shift,
         cbar = plt.gcf().axes[-1]
         cbar.tick_params(labelsize=5)
         plt.tight_layout()
-        # plt.xlabel('X shift (um)')
-        # plt.ylabel('Y shift (um)')
-        # plt.title(f'Z shift: {z_shift[j]*resolution_um} um')
+        plt.xlabel(f'{horizontal_axis} atlas shift (um)', fontsize=5)
+        plt.ylabel('DV atlas shift (um)', fontsize=5)
+        plt.title(f'{normal_axis} atlas shift: {z_shift[j]*resolution_um} um', fontsize=6)
         if j == max_ind[2]:
             plt.plot(best_x_shift*resolution_um, best_y_shift*resolution_um, 'ro')
     # use a single colorbar for all subplots to the right of the figure
@@ -282,7 +286,7 @@ def plot_probe_shank_outline(ax, probe_params, probe_x_px, probe_y_px, resolutio
                 color='black', linewidth=1)
 
 
-def plot_probe_on_atlas(atlas_image, cluster_colors, norm, probe_x_px, probe_y_px, probe_params, AP, ML, DV, save_path, resolution_um, text_pos, save_to_pickle=False, custom_format="png"):
+def plot_probe_on_atlas(atlas_image, cluster_colors, norm, probe_x_px, probe_y_px, probe_params, AP, ML, DV, save_path, resolution_um, text_pos, save_to_pickle=False, custom_format="png", probe_placement="coronal"):
     
     file_name = str(Path(save_path).stem)
 
@@ -295,6 +299,7 @@ def plot_probe_on_atlas(atlas_image, cluster_colors, norm, probe_x_px, probe_y_p
     scatter = ax.scatter(probe_x_px, probe_y_px, c=cluster_colors, norm=norm,  s=2, marker='s', alpha= 0.7)
     plot_probe_shank_outline(ax, probe_params, probe_x_px, probe_y_px, resolution_um)
     ax.text(text_pos[1], text_pos[0], f'AP: {AP} mm\nML: {ML} mm\nDV: {DV} mm', color='white', fontsize=10, )
+    ax.set_title(f"{probe_placement.capitalize()} atlas slice")
     plt.axis('off')
     plt.savefig(save_path, dpi=600, bbox_inches='tight', format=custom_format)
 

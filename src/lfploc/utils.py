@@ -8,6 +8,23 @@ from scipy.interpolate import griddata
 from scipy.signal import butter, filtfilt, welch
 
 
+def _validate_probe_placement(probe_placement):
+    if probe_placement not in ("coronal", "sagittal"):
+        raise ValueError("probe_placement must be 'coronal' or 'sagittal'")
+
+
+def _atlas_view(volume, probe_placement):
+    """View an AP x DV x ML atlas as slice x DV x horizontal position.
+
+    Coronal slices have ML horizontally; sagittal slices have AP horizontally,
+    with posterior positions to the right. Transposing does not copy the volume.
+    """
+    _validate_probe_placement(probe_placement)
+    if probe_placement == "sagittal":
+        return volume.transpose(2, 1, 0)
+    return volume
+
+
 def bandpass_filter(
         data : np.ndarray,
         lowcut : int | float,
@@ -44,7 +61,7 @@ def cluster_color_map_for_labels(labels, cmap_name='Blues', min_shade=0.3):
         return {}, []
     # Sort unique labels so mapping is deterministic
     unique_sorted = np.sort(unique)
-    cmap = plt.cm.get_cmap(cmap_name)
+    cmap = plt.get_cmap(cmap_name)
     shades = cmap(np.linspace(min_shade, 1.0, len(unique_sorted)))
     cluster_to_color = {lab: tuple(shades[i]) for i, lab in enumerate(unique_sorted)}
     colors = [cluster_to_color[int(l)] for l in labels]

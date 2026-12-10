@@ -3,7 +3,6 @@ import os
 import pandas as pd
 import re
 import statistics
-import json
 
 from brainglobe_atlasapi import BrainGlobeAtlas
 from pathlib import Path
@@ -19,6 +18,7 @@ from spikeinterface.core import BaseRecording
 
 from .plotting import plot_cluster_labels, plot_clusters_on_probe, plot_coordinates_on_atlas, plot_dbscan, plot_dendogram, plot_evaluation_matrix, plot_feature_grid_maps, plot_pca, plot_probe_on_atlas, plot_selected_features
 from .utils import bandpass_filter, build_border_image, cluster_color_map_for_labels, compute_psd, get_probe_properties, get_relabeled_atlas, remap_labels
+from .utils import _atlas_view, _validate_probe_placement
 
 
 try:
@@ -117,7 +117,8 @@ class Lfploc:
             atlas_id : str = "kim_mouse_isotropic_20um",
             ap : float = None,
             ml : float = None,
-            dv : float = None
+            dv : float = None,
+            probe_placement : str = "coronal"
     ) -> np.ndarray:
         """
         Run main localization algorithm. If ap, ml, and dv are not passed only the cluster labels
@@ -155,6 +156,9 @@ class Lfploc:
             ML coordinates. If not passed placement of probe on atlas is skipped.
         dv : str = None
             DV coordinates. If not passed placement of probe on atlas is skipped.
+        probe_placement : str = 'coronal'
+            'coronal' fixes AP and maps probe X to ML; 'sagittal' fixes ML
+            and maps probe X towards posterior AP. Shanks remain vertical.
 
         Returns
         -------
@@ -162,6 +166,8 @@ class Lfploc:
             (n_chs, 1) numpy array with cluster labels matching the generalized location of each electrode.
         """
         
+        _validate_probe_placement(probe_placement)
+
         if save_report_dir:
             os.makedirs(save_report_dir, exist_ok=True)
 
@@ -244,9 +250,13 @@ class Lfploc:
             "probe_params": [self.probe_specs]*(n_shanks*n_ch_per_shank)
         })
 
-        if ap and ml and dv:
+        if all(coordinate is not None for coordinate in (ap, ml, dv)):
             if save_report_dir:
-                self.place_probe_on_atlas(ap, ml, dv, save_report_dir, atlas_id, save_report_format, norm)
+                self.place_probe_on_atlas(
+                    ap, ml, dv, save_report_dir,
+                    atlas_id=atlas_id, save_report_format=save_report_format,
+                    norm=norm, probe_placement=probe_placement,
+                )
             else:
                 print("AP, ML, DV coordinates were provided but no directory to save report in (save_report_dir). Run place_probe_on_atlas and specify a path to save the report.")
 
@@ -536,8 +546,10 @@ class Lfploc:
             save_report_dir : str | Path,
             atlas_id : str = "kim_mouse_isotropic_20um",
             save_report_format : str = "png",
-            borders : bool = False
+            borders : bool = False,
+            probe_placement : str = "coronal"
         ):
+        _validate_probe_placement(probe_placement)
 
         os.makedirs(save_report_dir, exist_ok=True)
 
@@ -557,9 +569,7 @@ class Lfploc:
         print(f"Atlas resolution: {resolution_um} um")
 
         # load structure information using json file
-        json_path = os.path.join(atlas.root_dir, "structures.json")
-        with open(json_path, "r") as f:
-            structures = json.load(f)
+        structures = atlas.structures_list
 
         # Build a lookup: region_id -> RGB color
         id_to_rgb = {}
@@ -574,9 +584,6 @@ class Lfploc:
         annotation_image = atlas.annotation
         annotation_shape = annotation_image.shape
 
-        # position of text defining stereotactic coordinated
-        text_pos = (int(0.12*annotation_shape[1]), int(0.72*annotation_shape[0]))
-            
         # Convert AP, ML, DV (mm) to µm
         AP_um = ap * 1000
         ML_um = ml * 1000
@@ -588,17 +595,28 @@ class Lfploc:
         slice_y = int((bregma_pos[1] + DV_um) / resolution_um)
         slice_x = int((bregma_pos[2] - ML_um) / resolution_um)
 
-        selected_atlas = atlas.annotation
+        selected_atlas = _atlas_view(annotation_image, probe_placement)
         selected_rgb_map = id_to_rgb
 
+        if probe_placement == "coronal":
+            slice_index = slice_z
+            horizontal_index = slice_x + annotation_shape[2] // 2
+        else:
+            slice_index = slice_x + annotation_shape[2] // 2
+            horizontal_index = slice_z
+        if not (0 <= slice_index < selected_atlas.shape[0]
+                and 0 <= horizontal_index < selected_atlas.shape[2]):
+            raise ValueError("AP/ML coordinates are outside the atlas")
+
         # Prepare the annotation slice
-        selected_annotated_image = selected_atlas[slice_z, :, :]
+        selected_annotated_image = selected_atlas[slice_index, :, :]
+        text_pos = (int(0.12*selected_annotated_image.shape[0]),
+                    int(0.72*selected_annotated_image.shape[1]))
 
         # Map annotation IDs either to their native region colors or to border-only view.
         rgb_image = np.zeros((*selected_annotated_image.shape, 3), dtype=np.uint8)
 
         # get offsets based on atlas
-        x_atlas_offset = annotation_shape[2]//2
         y_atlas_offset = rgb_image.shape[2]
 
         if borders:
@@ -612,7 +630,7 @@ class Lfploc:
         # get first channel of RGB to simplify method
         rgb_image_first = rgb_image[:, :, 0]
         # get only values on the y axis aligned to the first point on the x axis in the probe
-        values_y = rgb_image_first[:, int(slice_x + x_atlas_offset)]
+        values_y = rgb_image_first[:, horizontal_index]
         # find first index where the image on the y-axis isn't equal to 0 (should lead to start of cortex)
         idx_cortex = np.argmax(values_y != values_y[0])
         # subtract this offset from DV and probe_y_px coordinates
@@ -621,9 +639,9 @@ class Lfploc:
         dv = DV_um / 1000
         print(f"Calculated offset between border and cortex: {offset_DV_um}um")
 
-        x_plot = slice_x + x_atlas_offset
+        x_plot = horizontal_index
         y_plot = y_atlas_offset - slice_y + idx_cortex
-        plot_coordinates_on_atlas(ap, ml, dv, rgb_image, x_plot, y_plot, text_pos, resolution_um, borders, save_report_dir, save_report_format)
+        plot_coordinates_on_atlas(ap, ml, dv, rgb_image, x_plot, y_plot, text_pos, resolution_um, borders, save_report_dir, save_report_format, probe_placement=probe_placement)
     
 
     def place_probe_on_atlas(
@@ -635,8 +653,10 @@ class Lfploc:
             atlas_id : str = "kim_mouse_isotropic_20um",
             save_report_format : str = "png",
             use_relabeled_if_available : bool = True,
-            norm = None
+            norm = None,
+            probe_placement : str = "coronal"
         ):
+        _validate_probe_placement(probe_placement)
 
         if not isinstance(self.df, pd.DataFrame):
             print("Labelling algorithm not run. Find labels with run()")
@@ -664,9 +684,7 @@ class Lfploc:
             print("Resolution not found in atlas_id.")
 
         # load structure information using json file
-        json_path = os.path.join(atlas.root_dir, "structures.json")
-        with open(json_path, "r") as f:
-            structures = json.load(f)
+        structures = atlas.structures_list
 
         # Build a lookup: region_id -> RGB color
         id_to_rgb = {}
@@ -680,7 +698,7 @@ class Lfploc:
         ## add warning no labels found in the atlas
 
         # reference image
-        reference_image = atlas.reference
+        reference_image = atlas.template
 
         # annotation image
         annotation_image = atlas.annotation
@@ -697,16 +715,28 @@ class Lfploc:
         slice_y = int((bregma_pos[1] + DV_um) / resolution_um)
         slice_x = int((bregma_pos[2] - ML_um) / resolution_um)
 
-        if relabeled_atlas and rgb_map_relabelled and self.probe_specs["n_shanks"] > 1:
+        if relabeled_atlas is not None and rgb_map_relabelled is not None and self.probe_specs["n_shanks"] > 1:
             selected_atlas = relabeled_atlas
             selected_rgb_map = rgb_map_relabelled
         else: 
             selected_atlas = atlas.annotation
             selected_rgb_map = id_to_rgb
 
+        if probe_placement == "coronal":
+            slice_index = slice_z
+            horizontal_index = slice_x + annotation_shape[2] // 2
+        else:
+            slice_index = slice_x + annotation_shape[2] // 2
+            horizontal_index = slice_z
+        selected_atlas = _atlas_view(selected_atlas, probe_placement)
+        reference_image = _atlas_view(reference_image, probe_placement)
+        if not (0 <= slice_index < selected_atlas.shape[0]
+                and 0 <= horizontal_index < selected_atlas.shape[2]):
+            raise ValueError("AP/ML coordinates are outside the atlas")
+
         # Prepare the annotation slice
-        selected_annotated_image = selected_atlas[slice_z, :, :]
-        selected_reference_image = reference_image[slice_z, :,:]
+        selected_annotated_image = selected_atlas[slice_index, :, :]
+        selected_reference_image = reference_image[slice_index, :, :]
 
         # Map annotation IDs to RGB colors
         rgb_image = np.zeros((*selected_annotated_image.shape, 3), dtype=np.uint8)
@@ -719,7 +749,7 @@ class Lfploc:
         # get first channel of RGB to simplify method
         rgb_image_first = rgb_image[:, :, 0]
         # get only values on the y axis aligned to the first point on the x axis in the probe
-        values_y = rgb_image_first[:, int(slice_x + annotation_shape[2]//2)]
+        values_y = rgb_image_first[:, horizontal_index]
         # find first index where the image on the y-axis isn't equal to 0 (should lead to start of cortex)
         idx_cortex = np.argmax(values_y != values_y[0])
         # subtract this offset from DV and probe_y_px coordinates
@@ -728,14 +758,13 @@ class Lfploc:
         dv = DV_um / 1000
         print(f"Calculated offset between border and cortex: {offset_DV_um}um")
 
-        save_path = save_report_dir + "/atlas"
+        save_path = os.path.join(save_report_dir, "atlas")
         os.makedirs(save_path, exist_ok=True)
 
         probe_x_um = self.df['X (um)'].values
         probe_y_um = self.df['Y (um)'].values
 
-        # calculate offsets in the x and y directions
-        x_offset = annotation_shape[2]//2 # center at the midline of the brain
+        # Calculate the vertical offset in the selected plane.
         y_offset = int(np.max(probe_y_um)/resolution_um)
 
         # flip y_values to match atlas direction
@@ -743,8 +772,14 @@ class Lfploc:
         cluster_labels = self.df['Cluster Label'].values
 
         # Convert probe coordinates (um) to atlas pixel coordinates
-        probe_x_px =  x_offset + slice_x + (probe_x_um / resolution_um)
+        probe_x_px = horizontal_index + (probe_x_um / resolution_um)
         probe_y_px = rgb_image.shape[2] - y_offset - slice_y + idx_cortex + (probe_y_um / resolution_um)
+        probe_cols = probe_x_px.astype(np.intp)
+        probe_rows = probe_y_px.astype(np.intp)
+        height, width = selected_annotated_image.shape
+        if (np.any(probe_x_px < 0) or np.any(probe_cols >= width)
+                or np.any(probe_y_px < 0) or np.any(probe_rows >= height)):
+            raise ValueError("Probe electrodes are outside the selected atlas slice")
 
         # Create blue shades mapping going darker from top clusters to bottom clusters
         cluster_labels, sorted_labels = remap_labels(cluster_labels, self.probe_specs)
@@ -754,49 +789,56 @@ class Lfploc:
         plot_clusters_on_probe(cluster_labels, cluster_to_color, self.probe_specs, save_report_dir, save_report_format)
 
         # Plot anatomy and probe clusters
-        text_pos = (int(0.12*annotation_shape[1]), int(0.72*annotation_shape[0])) 
-        plot_probe_on_atlas(rgb_image, colors, norm, probe_x_px, probe_y_px, self.probe_specs, np.round(ap,1), np.round(ml,1), np.round(dv,1), os.path.join(save_path, f'probe_labelled_atlas_original_pos.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format)
-        plot_probe_on_atlas(selected_reference_image, colors, norm, probe_x_px, probe_y_px, self.probe_specs, np.round(ap), np.round(ml,1), np.round(dv,1), os.path.join(save_path, f'probe_reference_atlas_original_pos.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format)
+        text_pos = (int(0.12*height), int(0.72*width))
+        plot_probe_on_atlas(rgb_image, colors, norm, probe_x_px, probe_y_px, self.probe_specs, np.round(ap,1), np.round(ml,1), np.round(dv,1), os.path.join(save_path, f'probe_labelled_atlas_original_pos.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format, probe_placement=probe_placement)
+        plot_probe_on_atlas(selected_reference_image, colors, norm, probe_x_px, probe_y_px, self.probe_specs, np.round(ap,1), np.round(ml,1), np.round(dv,1), os.path.join(save_path, f'probe_reference_atlas_original_pos.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format, probe_placement=probe_placement)
 
         # REALIGNMENT
         # find the best match in the x, y and z position to minimize the variation within clusters
-        n_pixel_region = np.zeros(len(unique_labels))
         label_regions = np.zeros(len(unique_labels))
-        x_shift = np.arange(-30, 30) # x shift range in pixels
-        y_shift = np.arange(-30, 30) # y shift range in pixels 
-        z_shift = np.arange(-8, 8) # z shift on the coronal plane
+        x_shift = np.arange(-30, 30) # Horizontal shifts: ML (coronal), AP (sagittal).
+        y_shift = np.arange(-30, 30) # DV shifts.
+        z_shift = np.arange(-8, 8) # Slice-normal shifts: AP (coronal), ML (sagittal).
         shape = [len(x_shift), len(y_shift), len(z_shift)]
 
-        evaluation_mat_label = np.zeros(shape) # evaluation matrix to check where the cluster match best the anatomy
+        # Valid scores are counts >= 0. Exclude out-of-atlas/hemisphere shifts.
+        evaluation_mat_label = np.full(shape, -1.0)
 
-        annotated_image = selected_atlas[slice_z , :, :]
+        annotated_image = selected_annotated_image
+        cluster_masks = [cluster_labels == label for label in unique_labels]
 
         # Assign to each region the mode value of where it was originally placed
-        for k, label in enumerate(unique_labels):
-            label_x_px = probe_x_px[cluster_labels == label].astype(np.int16) 
-            label_y_px = probe_y_px[cluster_labels == label].astype(np.int16)
-            values_label = annotated_image[label_y_px, label_x_px]
+        for k, mask in enumerate(cluster_masks):
+            values_label = annotated_image[probe_rows[mask], probe_cols[mask]]
             label_regions[k] = statistics.mode(values_label)
 
         for m, z_s in enumerate(z_shift):
-            selected_reference_image = reference_image[slice_z + z_s, :,:]
-            annotated_image = selected_atlas[slice_z + z_s, :, :]
+            candidate_slice = slice_index + z_s
+            if not 0 <= candidate_slice < selected_atlas.shape[0]:
+                continue
+            midline = annotation_shape[2] // 2
+            if (probe_placement == "sagittal" and self.probe_specs["n_shanks"] == 1
+                    and (slice_index < midline) != (candidate_slice < midline)):
+                continue
+            annotated_image = selected_atlas[candidate_slice, :, :]
             for i, x_s in enumerate(x_shift):
+                shifted_cols = probe_cols + x_s
+                if np.any(shifted_cols < 0) or np.any(shifted_cols >= width):
+                    continue
+                if (probe_placement == "coronal" and self.probe_specs["n_shanks"] == 1
+                        and (probe_x_px.mean() < midline) != (probe_x_px.mean() + x_s < midline)):
+                    continue
                 for j, y_s in enumerate(y_shift):
-                    for k, label in enumerate(unique_labels):
-                        # if there is only one shank, only consider shifts that keep the probe in the same hemisphere
-                        if self.probe_specs["n_shanks"] == 1:
-                            if (probe_x_px[cluster_labels == label].mean() < annotation_shape[2]//2 and probe_x_px[cluster_labels == label].mean() + x_s > annotation_shape[2]//2) or (probe_x_px[cluster_labels == label].mean() > annotation_shape[2]//2 and probe_x_px[cluster_labels == label].mean() + x_s < annotation_shape[2]//2):
-                                continue
-                        label_x_px = probe_x_px[cluster_labels == label].astype(np.int16) + x_s
-                        label_y_px = probe_y_px[cluster_labels == label].astype(np.int16) + y_s
-                        values_label = annotated_image[label_y_px, label_x_px]
+                    shifted_rows = probe_rows + y_s
+                    if np.any(shifted_rows < 0) or np.any(shifted_rows >= height):
+                        continue
+                    values = annotated_image[shifted_rows, shifted_cols]
+                    evaluation_mat_label[i, j, m] = sum(
+                        np.count_nonzero(values[mask] == label_regions[k])
+                        for k, mask in enumerate(cluster_masks)
+                    )
 
-                        n_pixel_region[k] = np.sum(values_label==label_regions[k] )
-
-                    evaluation_mat_label[i, j, m] = np.sum(n_pixel_region)
-
-        # Find the indices of the minimum value in the evaluation matrix
+        # Find the translation with the highest anatomical match count.
         max_ind = np.unravel_index(np.argmax(evaluation_mat_label), evaluation_mat_label.shape)
         best_x_shift = x_shift[max_ind[0]]
         best_y_shift = y_shift[max_ind[1]]
@@ -807,9 +849,9 @@ class Lfploc:
 
         plot_extent = [x_shift[0]*resolution_um, x_shift[-1]*resolution_um, y_shift[0]*resolution_um, y_shift[-1]*resolution_um]
 
-        plot_evaluation_matrix(evaluation_mat_label, max_ind, z_shift, best_x_shift, best_y_shift, resolution_um, plot_extent, save_report_dir, save_report_format)
+        plot_evaluation_matrix(evaluation_mat_label, max_ind, z_shift, best_x_shift, best_y_shift, resolution_um, plot_extent, save_report_dir, save_report_format, probe_placement=probe_placement)
 
-        selected_annotated_image = selected_atlas[slice_z + best_z_shift, :, :]
+        selected_annotated_image = selected_atlas[slice_index + best_z_shift, :, :]
 
         # Map annotation IDs to RGB colors
         rgb_image_sel = np.zeros((*selected_annotated_image.shape, 3), dtype=np.uint8)
@@ -818,12 +860,16 @@ class Lfploc:
             mask = selected_annotated_image == region_id
             rgb_image_sel[mask] = rgb
 
-        selected_reference_image = reference_image[slice_z + best_z_shift,:,:]
+        selected_reference_image = reference_image[slice_index + best_z_shift,:,:]
 
         # Plot anatomy and probe clusters in adjusted position
-        AP_new = np.round(ap - best_z_shift*resolution_um/1000,1)
-        ML_new = np.round(ml - best_x_shift * resolution_um/1000, 1)
+        if probe_placement == "coronal":
+            ap_shift, ml_shift = best_z_shift, best_x_shift
+        else:
+            ap_shift, ml_shift = best_x_shift, best_z_shift
+        AP_new = np.round(ap - ap_shift*resolution_um/1000,1)
+        ML_new = np.round(ml - ml_shift * resolution_um/1000, 1)
         DV_new = np.round(dv - best_y_shift*resolution_um/1000, 1)
 
-        plot_probe_on_atlas(selected_reference_image, colors, norm, probe_x_px + best_x_shift, probe_y_px + best_y_shift, self.probe_specs, AP_new, ML_new, DV_new, os.path.join(save_path, f'probe_reference_atlas_adjusted.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format)
-        plot_probe_on_atlas(rgb_image_sel, colors, norm, probe_x_px + best_x_shift, probe_y_px + best_y_shift, self.probe_specs, AP_new, ML_new, DV_new, os.path.join(save_path, f'probe_original_label_atlas_adjusted.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format)
+        plot_probe_on_atlas(selected_reference_image, colors, norm, probe_x_px + best_x_shift, probe_y_px + best_y_shift, self.probe_specs, AP_new, ML_new, DV_new, os.path.join(save_path, f'probe_reference_atlas_adjusted.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format, probe_placement=probe_placement)
+        plot_probe_on_atlas(rgb_image_sel, colors, norm, probe_x_px + best_x_shift, probe_y_px + best_y_shift, self.probe_specs, AP_new, ML_new, DV_new, os.path.join(save_path, f'probe_original_label_atlas_adjusted.{save_report_format}'), resolution_um, text_pos, custom_format=save_report_format, probe_placement=probe_placement)
